@@ -1,0 +1,236 @@
+#cloud-config
+# =============================================================================
+# autoinstall de Ubuntu 26.04.1 LTS — segunda mitad del disco, junto a Windows
+# =============================================================================
+# Esto se dispara solo, en la etapa 2, cuando flip-to-linux.ps1 (parte de
+# Windows) le dice a Ventoy que arranque este ISO. Instala Ubuntu en el
+# espacio libre que quedó tras encoger la partición de Windows al 50%,
+# REUTILIZANDO la partición EFI que Windows ya creó (no se toca su contenido).
+#
+# Usuario: labsistemas / <TU_CONTRASEÑA> (mismo usuario y clave que en Windows)
+autoinstall:
+  version: 1
+
+  # Cero pantallas interactivas: si algo no calza, que falle claramente
+  # (revisar a mano esa PC) en vez de quedarse esperando un clic.
+  interactive-sections: []
+
+  locale: es_CO.UTF-8
+  keyboard:
+    layout: latam
+
+  # ---------------------------------------------------------------------
+  # early-commands: detecta el disco, BORRA cualquier particion que no
+  # sea de Windows (residuo de un intento anterior que no llego a buen
+  # termino), y REGENERA por completo la seccion "storage" de este mismo
+  # archivo antes de que el instalador la use (Ubuntu vuelve a leer
+  # /autoinstall.yaml despues de correr early-commands — mecanismo
+  # oficial documentado por Canonical).
+  #
+  # v2: la primera version solo declaraba la particion EFI como "a
+  # conservar" y no le daba su tamaño -> curtin no podia calcular donde
+  # terminaba esa particion, y tronaba con "unsupported operand type(s)
+  # for +: 'int' and 'NoneType'".
+  #
+  # v3: si este script ya se habia corrido antes en la MISMA pc (por
+  # ejemplo le diste "Reintentar" en vez de apagar y prender del todo),
+  # el disco ya tenia una particion extra de un intento previo, y
+  # ademas /autoinstall.yaml ya no tenia la forma que esperabamos ->
+  # "KeyError: 'autoinstall'". Ahora el script es IDEMPOTENTE: identifica
+  # las particiones de Windows por su tipo real (EFI/MSR/datos de
+  # Windows) sin importar cuantas particiones extra haya, BORRA
+  # cualquier particion que no sea de Windows, y vuelve a crear la de
+  # Ubuntu limpia con todo el espacio libre restante. Tambien acepta
+  # que /autoinstall.yaml venga con o sin la llave "autoinstall:" por
+  # fuera, sin importar cual de las dos formas tenga en este momento.
+  #
+  # v4: con v3 el early-commands corria perfecto (log limpio) pero
+  # subiquity fallaba despues, al aplicar el storage config, con
+  # "Exception: autoinstall config did not create needed bootloader
+  # partition". Causa: a la particion EFI que se REUTILIZA de Windows
+  # solo le poniamos "grub_device": true, pero eso es una pista para
+  # curtin sobre en que disco instalar grub — lo que subiquity/curtin
+  # realmente necesitan para RECONOCER una particion existente como el
+  # ESP valido es el "flag": "boot" (documentado en curtin: en tablas
+  # GPT ese flag marca el GUID de tipo EFI System Partition). Ahora la
+  # particion EFI existente lleva AMBOS: "flag": "boot" y
+  # "grub_device": true.
+  #
+  # *** ESTA ES LA PARTE A REVISAR PRIMERO SI ALGO FALLA EN LA PC #1 ***
+  # Log completo en /var/log/lab-autoinstall.log dentro del instalador
+  # (Ctrl+Alt+F2 para una shell si necesitas mirarlo en vivo).
+  # ---------------------------------------------------------------------
+  early-commands:
+    - |
+      set -e
+      LOG=/var/log/lab-autoinstall.log
+      log() { echo "[lab-autoinstall] $*" | tee -a "$LOG"; }
+      log "Detectando disco interno y particiones existentes..."
+
+      set +e
+      python3 - <<'PYEOF' > /tmp/early-py.log 2>&1
+      import json, subprocess, re, sys
+      import yaml
+
+      def die(msg):
+          print("ABORT: " + msg)
+          sys.exit(1)
+
+      def probe():
+          out = subprocess.check_output(
+              ["lsblk", "-J", "-b", "-o", "NAME,TYPE,RM,PARTTYPE,PATH,SIZE"]
+          ).decode()
+          data = json.loads(out)["blockdevices"]
+          disks = [d for d in data if d.get("type") == "disk" and str(d.get("rm")) in ("False", "0")]
+          if len(disks) != 1:
+              die("se esperaba 1 disco fijo (no removible) y se encontraron %d: %s" %
+                  (len(disks), [d.get("path") for d in disks]))
+          return disks[0]
+
+      def partnum(path):
+          m = re.search(r"(\d+)$", path)
+          return int(m.group(1)) if m else None
+
+      ESP_GUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+      MSR_GUID = "e3c9e316-0b5c-4db8-817d-f92df00215ae"
+      WIN_DATA_GUID = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+      WINDOWS_GUIDS = {ESP_GUID, MSR_GUID, WIN_DATA_GUID}
+
+      disk = probe()
+      parts = disk.get("children") or []
+      if not parts:
+          die("%s no tiene particiones. ¿ya corrio la instalacion de Windows en esta PC?" % disk["path"])
+
+      # Borra cualquier particion que NO sea de Windows (residuo de un
+      # intento anterior de instalar Ubuntu que no termino bien), para
+      # que este intento siempre arranque de una base limpia y confiable.
+      extra = [p for p in parts if (p.get("parttype") or "").lower() not in WINDOWS_GUIDS]
+      for p in sorted(extra, key=lambda p: partnum(p["path"]) or 0, reverse=True):
+          n = partnum(p["path"])
+          print("Borrando particion residual numero %s (%s, %d MB) de un intento anterior..." %
+                (n, p["path"], int(p["size"]) // 1024 // 1024))
+          subprocess.check_call(["parted", "-s", disk["path"], "rm", str(n)])
+
+      if extra:
+          disk = probe()
+          parts = disk.get("children") or []
+
+      def get_ptype(p):
+          return (p.get("parttype") or "").lower()
+
+      if not any(get_ptype(p) == ESP_GUID for p in parts):
+          die("no se encontro particion EFI de Windows en %s" % disk["path"])
+
+      parts_sorted = sorted(parts, key=lambda p: partnum(p["path"]) or 0)
+      print("Disco: %s" % disk["path"])
+      for p in parts_sorted:
+          print("  particion %s: %s (%d MB)" %
+                (partnum(p["path"]), p["path"], int(p["size"]) // 1024 // 1024))
+
+      disk_id = "disk-lab"
+      config = [{"type": "disk", "id": disk_id, "path": disk["path"],
+                 "ptable": "gpt", "preserve": True}]
+
+      esp_part_id = None
+      last_num = 0
+      for p in parts_sorted:
+          n = partnum(p["path"])
+          if n is None:
+              continue
+          last_num = max(last_num, n)
+          pid = "existing-part-%d" % n
+          entry = {"type": "partition", "id": pid, "device": disk_id,
+                    "number": n, "size": int(p["size"]), "preserve": True}
+          if get_ptype(p) == ESP_GUID:
+              entry["grub_device"] = True
+              entry["flag"] = "boot"
+              esp_part_id = pid
+          config.append(entry)
+
+      new_part_id = "ubuntu-root-part"
+      config.append({"type": "partition", "id": new_part_id, "device": disk_id,
+                      "number": last_num + 1, "preserve": False, "size": -1})
+      config.append({"type": "format", "id": "ubuntu-root-fmt",
+                      "volume": new_part_id, "fstype": "ext4"})
+      # v5: un "mount" debe apuntar al id de un "format", no al id de la
+      # particion directamente. Para la particion nueva de Ubuntu ya
+      # teniamos ese "format" (arriba). Para la particion EFI que
+      # REUTILIZAMOS de Windows nos faltaba: sin un "format" (aunque sea
+      # con preserve:true, para no tocar el contenido) subiquity no
+      # registra ningun sistema de archivos en esa particion, y por eso
+      # el "mount" a /boot/efi quedaba huerfano -> "Exception: autoinstall
+      # config did not create needed bootloader partition", pese a tener
+      # grub_device:true y flag:boot en la particion.
+      config.append({"type": "format", "id": "esp-fmt",
+                      "volume": esp_part_id, "fstype": "fat32", "preserve": True})
+      config.append({"type": "mount", "id": "esp-mount",
+                      "device": "esp-fmt", "path": "/boot/efi"})
+      config.append({"type": "mount", "id": "ubuntu-root-mount",
+                      "device": "ubuntu-root-fmt", "path": "/"})
+
+      with open("/autoinstall.yaml") as f:
+          raw = yaml.safe_load(f)
+
+      # /autoinstall.yaml puede venir envuelto en "autoinstall:" (forma
+      # original) o ya "desenvuelto" si el instalador reintenta sin
+      # reiniciar del todo -> se manejan las dos formas sin asumir cual es.
+      if isinstance(raw, dict) and "autoinstall" in raw:
+          raw["autoinstall"]["storage"] = {"config": config}
+          result = raw
+      else:
+          if not isinstance(raw, dict):
+              raw = {}
+          raw["storage"] = {"config": config}
+          result = raw
+
+      with open("/autoinstall.yaml", "w") as f:
+          yaml.safe_dump(result, f, sort_keys=False)
+
+      print("OK: storage config regenerado, particion nueva de Ubuntu = numero %d (resto del disco)" % (last_num + 1))
+      PYEOF
+
+      PY_RC=$?
+      set -e
+      cat /tmp/early-py.log >> "$LOG"
+      cat /tmp/early-py.log
+
+      if [ "$PY_RC" -ne 0 ]; then
+        log "ABORT: fallo la deteccion/regeneracion de storage (ver arriba). Se detiene la instalacion."
+        exit 1
+      fi
+      log "storage config de /autoinstall.yaml regenerado. Continuando instalacion normal."
+
+  # ---------------------------------------------------------------------
+  # storage: placeholder minimo y valido — early-commands lo REEMPLAZA
+  # por completo con la configuracion real de esta PC antes de usarse.
+  # ---------------------------------------------------------------------
+  storage:
+    config: []
+
+  identity:
+    hostname: labsistemas
+    username: labsistemas
+    # Genera el hash con: openssl passwd -6 "<TU_CONTRASEÑA>"  y pégalo abajo
+    password: "REEMPLAZAR_CON_HASH_GENERADO"
+
+  ssh:
+    install-server: true
+    allow-pw: true
+
+  packages:
+    - gnupg
+    - curl
+    - git
+
+  # ---------------------------------------------------------------------
+  # late-commands: corren con el sistema instalado montado en /target.
+  # Activamos os-prober para que GRUB detecte Windows automáticamente y
+  # aparezca en el menú (dual-boot real), y regeneramos grub.cfg.
+  # ---------------------------------------------------------------------
+  late-commands:
+    - curtin in-target --target=/target -- sed -i 's/^GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/' /etc/default/grub
+    - curtin in-target --target=/target -- bash -c "grep -q GRUB_DISABLE_OS_PROBER /etc/default/grub || echo GRUB_DISABLE_OS_PROBER=false >> /etc/default/grub"
+    - curtin in-target --target=/target -- update-grub
+    - echo "STAGE3-DONE $(date -Is)" >> /target/var/log/lab-autoinstall.log
+
+  shutdown: reboot
